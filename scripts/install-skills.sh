@@ -2,8 +2,10 @@
 set -euo pipefail
 
 # Links all skills in this repository into a local repository's .agents/skills
-# directory, then appends AGENTS_WORKFLOW.md to that repository's AGENTS.md.
-# With --force, recreates .agents/skills and overwrites AGENTS.md.
+# directory and every skill's agents/*.md into its .claude/agents directory,
+# then appends AGENTS_WORKFLOW.md to that repository's AGENTS.md.
+# With --force, recreates .agents/skills and overwrites AGENTS.md. The agents
+# directory is never removed because the target may keep its own agents there.
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 WORKFLOW="$REPO/AGENTS_WORKFLOW.md"
@@ -53,6 +55,7 @@ TARGET_ROOT="$(cd "$TARGET_ROOT" && pwd)"
 AGENTS_DIR="$TARGET_ROOT/.agents"
 DEST="$AGENTS_DIR/skills"
 AGENTS="$TARGET_ROOT/AGENTS.md"
+AGENTS_DEST="$TARGET_ROOT/.claude/agents"
 
 if [ ! -f "$WORKFLOW" ]; then
   echo "error: missing workflow file: $WORKFLOW" >&2
@@ -93,6 +96,20 @@ while IFS= read -r -d '' skill_md; do
 
   ln -sfn "$src" "$target"
   echo "linked $name -> $src"
+done
+
+find "$REPO/skills" -path '*/agents/*.md' -not -path '*/node_modules/*' -print0 |
+while IFS= read -r -d '' agent_md; do
+  name="$(basename "$agent_md" .md)"
+  target="$AGENTS_DEST/$name.md"
+
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    rm -f "$target"
+  fi
+
+  mkdir -p "$AGENTS_DEST"
+  ln -sfn "$agent_md" "$target"
+  echo "linked agent $name -> $agent_md"
 done
 
 workflow_size="$(wc -c < "$WORKFLOW" | tr -d ' ')"

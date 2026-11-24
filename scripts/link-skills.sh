@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Links all skills in the repository to ~/.claude/skills, so that
-# they can be used by the local Claude CLI.
+# Links all skills in the repository to ~/.agents/skills and every skill's
+# agents/*.md to ~/.claude/agents, so that they can be used by the local
+# Claude CLI.
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 DEST="$HOME/.agents/skills"
+AGENTS_DEST="$HOME/.claude/agents"
 
 # If ~/.claude/skills is a symlink that resolves into this repo, we'd end up
 # writing the per-skill symlinks back into the repo's own skills/ tree. Detect
@@ -35,4 +37,18 @@ while IFS= read -r -d '' skill_md; do
 
   ln -sfn "$src" "$target"
   echo "linked $name -> $src"
+done
+
+find "$REPO/skills" -path '*/agents/*.md' -not -path '*/node_modules/*' -print0 |
+while IFS= read -r -d '' agent_md; do
+  name="$(basename "$agent_md" .md)"
+  target="$AGENTS_DEST/$name.md"
+
+  if [ -e "$target" ] && [ ! -L "$target" ]; then
+    rm -f "$target"
+  fi
+
+  mkdir -p "$AGENTS_DEST"
+  ln -sfn "$agent_md" "$target"
+  echo "linked agent $name -> $agent_md"
 done
