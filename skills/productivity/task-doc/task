@@ -1,0 +1,300 @@
+#!/bin/bash
+set -eu
+
+# macOS awk compares strings by collation in a UTF-8 locale, so different Hangul headings compare equal.
+export LC_ALL=C
+
+dir=doc/task
+today=${TASK_TODAY:-$(date +%F)}
+log_max=300
+log_keep=50
+state_max=20
+state_heading='## 현재 상태'
+log_heading='## 진행 로그'
+usage='usage: task <new|status|log|state|decide|ls|ready|show|dec|tail|archive> ...'
+
+die() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+path_of() {
+  echo "$dir/$1.md"
+}
+
+existing() {
+  local file
+  file=$(path_of "$1")
+  [ -f "$file" ] || die "no task $1"
+  echo "$file"
+}
+
+one_line() {
+  printf '%s' "$1" | tr '\n' ' '
+}
+
+set_field() {
+  VALUE=$3 awk -v key="$2" '
+    NR == 1 && $0 == "---" { inside = 1; print; next }
+    inside && $0 == "---" { inside = 0 }
+    inside && index($0, key ":") == 1 { print key ": " ENVIRON["VALUE"]; next }
+    { print }' "$1" > "$1.tmp"
+  mv "$1.tmp" "$1"
+}
+
+log_entries() {
+  awk -v heading="$log_heading" '
+    found && $0 != "" { print }
+    $0 == heading { found = 1 }' "$1"
+}
+
+count_log_entries() {
+  log_entries "$1" | wc -l | tr -d ' '
+}
+
+has_tasks() {
+  compgen -G "$dir/*.md" > /dev/null
+}
+
+task_new() {
+  [ $# -ge 2 ] || die "usage: task new <ID> <title> [dependency ID...]"
+  local id=$1 title file dependencies
+  title=$(one_line "$2")
+  shift 2
+  case $id in
+    '' | *[!A-Za-z0-9._-]*) die "bad id $id" ;;
+  esac
+  file=$(path_of "$id")
+  [ ! -e "$file" ] || die "task $id exists"
+  dependencies=$(printf '%s, ' "$@")
+  dependencies=${dependencies%, }
+  mkdir -p "$dir"
+  printf -- '---\nid: %s\ntitle: %s\nstatus: todo\ndepends_on: [%s]\nupdated: %s\n---\n\n%s\n\n## 결정 기록\n\n%s\n' \
+    "$id" "$title" "$dependencies" "$today" "$state_heading" "$log_heading" > "$file"
+}
+
+task_status() {
+  [ $# -eq 2 ] || die "usage: task status <ID> <todo|doing|blocked|done>"
+  case $2 in
+    todo | doing | blocked | done) ;;
+    *) die "bad status $2" ;;
+  esac
+  local file
+  file=$(existing "$1")
+  set_field "$file" status "$2"
+  set_field "$file" updated "$today"
+}
+
+task_log() {
+  [ $# -eq 2 ] || die "usage: task log <ID> <text>"
+  local file count
+  file=$(existing "$1")
+  grep -qxF -- "$log_heading" "$file" || die "no log section in $1"
+  printf -- '- %s %s\n' "$today" "$(one_line "$2")" >> "$file"
+  set_field "$file" updated "$today"
+  count=$(count_log_entries "$file")
+  [ "$count" -le "$log_max" ] || echo "archive needed: $count"
+}
+
+task_state() {
+  [ $# -eq 1 ] || die "usage: task state <ID> < text"
+  local file body lines
+  file=$(existing "$1")
+  grep -qxF -- "$state_heading" "$file" || die "no state section in $1"
+  body=$(cat)
+  [ -n "$body" ] || die "empty state"
+  lines=$(printf '%s\n' "$body" | wc -l | tr -d ' ')
+  [ "$lines" -le "$state_max" ] || die "state over $state_max lines"
+  BODY=$body awk -v heading="$state_heading" '
+    $0 == heading { print; print ""; print ENVIRON["BODY"]; print ""; skipping = 1; next }
+    skipping && index($0, "## ") == 1 { skipping = 0 }
+    !skipping { print }' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+  set_field "$file" updated "$today"
+}
+
+task_decide() {
+  local usage_decide="usage: task decide <ID> <decision> <reason> [--replaces D<n>]"
+  [ $# -eq 3 ] || [ $# -eq 5 ] || die "$usage_decide"
+  local id=$1 decision reason old="" file number new
+  decision=$(one_line "$2")
+  reason=$(one_line "$3")
+  file=$(existing "$id")
+  grep -qxF -- "$log_heading" "$file" || die "no log section in $id"
+  if [ $# -eq 5 ]; then
+    [ "$4" = --replaces ] || die "$usage_decide"
+    old="$id-D${5##*D}"
+    grep -qF -- "### $old " "$file" || die "no decision $old"
+  fi
+  number=$(awk -v prefix="### $id-D" '
+    index($0, prefix) == 1 { found = substr($0, length(prefix) + 1) + 0; if (found > last) last = found }
+    END { print last + 1 }' "$file")
+  new="$id-D$number"
+  OLD=${old:+### $old } MARK="- 대체됨: $new" BLOCK="### $new $decision"$'\n'"- 근거: $reason"$'\n' \
+    awk -v log_heading="$log_heading" '
+    function release() { while (held > 0) { print ""; held-- } }
+    function close_old() { if (in_old) { print ENVIRON["MARK"]; in_old = 0 } release() }
+    index($0, "##") == 1 {
+      close_old()
+      if ($0 == log_heading) print ENVIRON["BLOCK"]
+      if (ENVIRON["OLD"] != "" && index($0, ENVIRON["OLD"]) == 1) in_old = 1
+      print
+      next
+    }
+    in_old && $0 == "" { held++; next }
+    { release(); print }
+    END { close_old() }' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+  set_field "$file" updated "$today"
+  echo "$new"
+}
+
+task_ls() {
+  [ $# -le 1 ] || die "usage: task ls [status]"
+  has_tasks || return 0
+  awk -v want="${1:-}" '
+    FNR == 1 { if ($0 != "---") nextfile; status = ""; title = ""; next }
+    $0 == "---" {
+      id = FILENAME; sub(/.*\//, "", id); sub(/\.md$/, "", id)
+      if (want == "" || status == want) print id, status, title
+      nextfile
+    }
+    index($0, "status: ") == 1 { status = substr($0, 9) }
+    index($0, "title: ") == 1 { title = substr($0, 8) }' "$dir"/*.md
+}
+
+task_ready() {
+  [ $# -eq 0 ] || die "usage: task ready"
+  has_tasks || return 0
+  awk '
+    FNR == 1 {
+      if ($0 != "---") nextfile
+      id = FILENAME; sub(/.*\//, "", id); sub(/\.md$/, "", id)
+      order[++count] = id
+      next
+    }
+    $0 == "---" { nextfile }
+    index($0, "status: ") == 1 { status[id] = substr($0, 9) }
+    index($0, "title: ") == 1 { title[id] = substr($0, 8) }
+    index($0, "depends_on: ") == 1 { dependencies[id] = substr($0, 13) }
+    END {
+      for (i = 1; i <= count; i++) {
+        id = order[i]
+        if (status[id] != "todo") continue
+        list = dependencies[id]
+        gsub(/\[|\]| /, "", list)
+        total = split(list, needed, ",")
+        ready = 1
+        for (j = 1; j <= total; j++) if (status[needed[j]] != "done") ready = 0
+        if (ready) print id, title[id]
+      }
+    }' "$dir"/*.md
+}
+
+task_show() {
+  [ $# -eq 1 ] || die "usage: task show <ID>"
+  local file
+  file=$(existing "$1")
+  awk -v id="$1" -v heading="$state_heading" '
+    NR == 1 && $0 == "---" { inside = 1; next }
+    inside && $0 == "---" {
+      inside = 0
+      line = id " " status " " title
+      if (dependencies != "") line = line " deps=" dependencies
+      print line " updated=" updated
+      next
+    }
+    inside && index($0, "status: ") == 1 { status = substr($0, 9) }
+    inside && index($0, "title: ") == 1 { title = substr($0, 8) }
+    inside && index($0, "updated: ") == 1 { updated = substr($0, 10) }
+    inside && index($0, "depends_on: ") == 1 { dependencies = substr($0, 13); gsub(/\[|\]| /, "", dependencies) }
+    inside { next }
+    $0 == heading { in_state = 1; next }
+    in_state && index($0, "## ") == 1 { exit }
+    in_state && $0 == "" { held++; next }
+    in_state {
+      if (!started) held = 0
+      while (held > 0) { print ""; held-- }
+      started = 1
+      print
+    }' "$file"
+}
+
+task_dec() {
+  [ $# -eq 1 ] || die "usage: task dec <ID> | task dec <ID>-D<n>"
+  local file id block
+  if [ -f "$(path_of "$1")" ]; then
+    awk -v prefix="### $1-D" -v mark="- 대체됨: $1-" '
+      function flush() {
+        if (current != "") print current (replaced != "" ? " (대체됨 " replaced ")" : "")
+        current = ""
+        replaced = ""
+      }
+      index($0, "##") == 1 { flush(); if (index($0, prefix) == 1) current = substr($0, length(prefix)) }
+      current != "" && index($0, mark) == 1 { replaced = substr($0, length(mark) + 1) }
+      END { flush() }' "$(path_of "$1")"
+    return
+  fi
+  case $1 in
+    *-D[0-9]*) id=${1%-D*} ;;
+    *) die "no task $1" ;;
+  esac
+  file=$(existing "$id")
+  block=$(awk -v heading="### $1 " '
+    index($0, "##") == 1 { if (found) exit; if (index($0, heading) == 1) found = 1 }
+    found && $0 == "" { held++; next }
+    found { while (held > 0) { print ""; held-- } print }' "$file")
+  [ -n "$block" ] || die "no decision $1"
+  printf '%s\n' "$block"
+}
+
+task_tail() {
+  [ $# -eq 1 ] || [ $# -eq 2 ] || die "usage: task tail <ID> [n]"
+  local file
+  file=$(existing "$1")
+  log_entries "$file" | tail -n "${2:-5}"
+}
+
+task_archive() {
+  [ $# -eq 1 ] || die "usage: task archive <ID>"
+  local id=$1 file count moved archive range
+  local is_index='function is_index() { return substr($2, 11, 1) == "~" && $3 == "로그" && $5 == "보관" }'
+  file=$(existing "$id")
+  count=$(count_log_entries "$file")
+  if [ "$count" -le "$log_max" ]; then
+    echo "skip $count"
+    return
+  fi
+  moved=$(log_entries "$file" | awk -v keep="$log_keep" "$is_index"'
+    !is_index() { entries++ }
+    END { print entries - keep }')
+  archive="$dir/archive/$id-log.md"
+  mkdir -p "$dir/archive"
+  log_entries "$file" | awk -v moved="$moved" "$is_index"'
+    !is_index() && ++seen <= moved { print }' >> "$archive"
+  range=$(log_entries "$file" | awk -v moved="$moved" "$is_index"'
+    is_index() { next }
+    ++seen == 1 { first = substr($2, 1, 10) }
+    seen == moved { last = substr($2, 1, 10) }
+    END { print first "~" last }')
+  LINE="- $range 로그 ${moved}줄. 보관 $archive" awk -v heading="$log_heading" -v moved="$moved" "$is_index"'
+    found && $0 != "" && !is_index() {
+      seen++
+      if (seen == 1) print ENVIRON["LINE"]
+      if (seen <= moved) next
+    }
+    $0 == heading { found = 1 }
+    { print }' "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+  echo "moved $moved"
+}
+
+[ $# -ge 1 ] || die "$usage"
+command=$1
+shift
+case $command in
+  new) ;;
+  status | log | state | decide | ls | ready | show | dec | tail | archive) [ -d "$dir" ] || die "no doc/task in $PWD" ;;
+  *) die "$usage" ;;
+esac
+"task_$command" "$@"
